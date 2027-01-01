@@ -1,0 +1,32 @@
+From 0da2688f3e25af4d3e34baf7f6330d186695edee Mon Sep 17 00:00:00 2001
+From: "Alan T. DeKok" <aland@freeradius.org>
+Date: Wed, 30 Dec 2026 09:51:36 -0500
+Subject: [PATCH] add and use fr_pair_is_safe_for_c()
+
+which checks if there are embedded NULs in a VALUE_PAIR
+
+(cherry picked from commit dab04c8462fbc27da863a1bd17210362158d4acb)
+[only the change to src/include/libradius.h, which the next two need]
+---
+ src/include/libradius.h | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/src/include/libradius.h b/src/include/libradius.h
+index 0c711bc..37e0472 100644
+--- a/src/include/libradius.h
++++ b/src/include/libradius.h
+@@ -705,6 +705,14 @@ FR_TOKEN 	fr_pair_raw_from_str(char const **ptr, VALUE_PAIR_RAW *raw);
+ FR_TOKEN	fr_pair_list_afrom_str(TALLOC_CTX *ctx, char const *buffer, VALUE_PAIR **head);
+ int		fr_pair_list_afrom_file(TALLOC_CTX *ctx, VALUE_PAIR **out, FILE *fp, bool *pfiledone);
+ 
++#define str_is_safe_for_c(_str, _length) (((_str) != NULL) && ((_length) > 0) && (strlen(_str) == (_length)))
++
++static inline bool fr_pair_is_safe_for_c(VALUE_PAIR const *vp)
++{
++	if (vp->da->type != PW_TYPE_STRING) return false;
++
++	return str_is_safe_for_c(vp->vp_strvalue, vp->vp_length);
++}
+ 
+ /** Compare two attributes using and operator.
+  *
