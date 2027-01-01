@@ -1,0 +1,173 @@
+From 76ae21fe56907b4d682d607a047272e109bd64cc Mon Sep 17 00:00:00 2001
+From: image-build <image-build@localhost>
+Date: Fri, 1 Jan 2027 18:00:00 +0000
+Subject: [PATCH] Don't walk the list again for each name in a certificate
+
+cbtls_verify() makes an attribute of each alternative name, CRL distribution
+point, extension, and key usage in a certificate. fr_pair_make() adds it to
+the list, and walks the whole list to find its end. So a certificate with
+many names takes much longer than it has to, and that is also done for one
+which nobody has signed.
+
+Add them with a cursor, which remembers the end of the list. The attributes
+and their order are the same as before.
+
+[not an upstream commit: written for this image, until a release has the same]
+---
+ src/main/tls.c | 43 +++++++++++++++++++++++++++++--------------
+ 1 file changed, 29 insertions(+), 14 deletions(-)
+
+diff --git a/src/main/tls.c b/src/main/tls.c
+index 697d458..e44d0d7 100644
+--- a/src/main/tls.c
++++ b/src/main/tls.c
+@@ -2175,13 +2175,19 @@ static void cert_name_oneline(X509_NAME const *name, char *buf, size_t buflen)
+  *	The holder of a certificate chooses the names in the certificate.  fr_pair_make() decodes
+  *	escapes in a value, which would turn the CN "adm\151n" into "admin".  The value is therefore
+  *	copied verbatim.
++ *
++ *	A certificate can have thousands of names.  fr_pair_make() walks the whole list to add an
++ *	attribute to it, but the cursor remembers the end of the list.
+  */
+-static VALUE_PAIR *cert_name_make(TALLOC_CTX *ctx, VALUE_PAIR **certs, char const *attr, char const *value, FR_TOKEN op)
++static VALUE_PAIR *cert_name_make(TALLOC_CTX *ctx, vp_cursor_t *certs, char const *attr, char const *value, FR_TOKEN op)
+ {
+ 	VALUE_PAIR *vp;
+ 
+-	vp = fr_pair_make(ctx, certs, attr, NULL, op);
+-	if (vp) fr_pair_value_strcpy(vp, value);
++	vp = fr_pair_make(ctx, NULL, attr, NULL, op);
++	if (!vp) return NULL;
++
++	fr_pair_value_strcpy(vp, value);
++	fr_cursor_insert(certs, vp);
+ 
+ 	return vp;
+ }
+@@ -2190,7 +2196,7 @@ static VALUE_PAIR *cert_name_make(TALLOC_CTX *ctx, VALUE_PAIR **certs, char cons
+  *	Create a certificate attribute from a string in the certificate, converted to UTF-8.  Some
+  *	string types store each character in more than one byte, and the raw bytes are not a C string.
+  */
+-static VALUE_PAIR *cert_pair_make(TALLOC_CTX *ctx, VALUE_PAIR **certs, char const *attr, ASN1_STRING const *str, FR_TOKEN op)
++static VALUE_PAIR *cert_pair_make(TALLOC_CTX *ctx, vp_cursor_t *certs, char const *attr, ASN1_STRING const *str, FR_TOKEN op)
+ {
+ 	unsigned char	*utf8 = NULL;
+ 	VALUE_PAIR	*vp;
+@@ -3346,6 +3352,7 @@ int cbtls_verify(int ok, X509_STORE_CTX *ctx)
+ 	ASN1_INTEGER	*sn = NULL;
+ 	ASN1_TIME	*asn_time = NULL;
+ 	VALUE_PAIR	**certs;
++	vp_cursor_t	cursor;
+ 	char **identity;
+ #ifdef HAVE_OPENSSL_OCSP_H
+ 	X509_STORE	*ocsp_store = NULL;
+@@ -3464,18 +3471,23 @@ int cbtls_verify(int ok, X509_STORE_CTX *ctx)
+ 		rdebug_pair(L_DBG_LVL_2, request, vp, NULL);
+ 	}
+ 
++	/*
++	 *	From here on, add to the list only with this cursor.
++	 */
++	if (certs) fr_cursor_init(&cursor, certs);
++
+ 	/*
+ 	 *	Get the Subject & Issuer
+ 	 */
+ 	cert_name_oneline(X509_get_subject_name(client_cert), subject, sizeof(subject));
+ 	if (certs && (lookup <= 1) && subject[0]) {
+-		vp = cert_name_make(talloc_ctx, certs, cert_attr_names[FR_TLS_SUBJECT][lookup], subject, T_OP_SET);
++		vp = cert_name_make(talloc_ctx, &cursor, cert_attr_names[FR_TLS_SUBJECT][lookup], subject, T_OP_SET);
+ 		rdebug_pair(L_DBG_LVL_2, request, vp, NULL);
+ 	}
+ 
+ 	cert_name_oneline(X509_get_issuer_name(client_cert), issuer, sizeof(issuer));
+ 	if (certs && (lookup <= 1) && issuer[0]) {
+-		vp = cert_name_make(talloc_ctx, certs, cert_attr_names[FR_TLS_ISSUER][lookup], issuer, T_OP_SET);
++		vp = cert_name_make(talloc_ctx, &cursor, cert_attr_names[FR_TLS_ISSUER][lookup], issuer, T_OP_SET);
+ 		rdebug_pair(L_DBG_LVL_2, request, vp, NULL);
+ 	}
+ 
+@@ -3484,7 +3496,7 @@ int cbtls_verify(int ok, X509_STORE_CTX *ctx)
+ 	 */
+ 	cert_common_name(client_cert, common_name, sizeof(common_name));
+ 	if (certs && (lookup <= 1) && common_name[0] && subject[0]) {
+-		vp = cert_name_make(talloc_ctx, certs, cert_attr_names[FR_TLS_CN][lookup], common_name, T_OP_SET);
++		vp = cert_name_make(talloc_ctx, &cursor, cert_attr_names[FR_TLS_CN][lookup], common_name, T_OP_SET);
+ 		rdebug_pair(L_DBG_LVL_2, request, vp, NULL);
+ 	}
+ 
+@@ -3505,7 +3517,7 @@ int cbtls_verify(int ok, X509_STORE_CTX *ctx)
+ 				url = get_cdp_url(dp);
+ 				if (!url || (ASN1_STRING_length(url) >= 1024)) continue;
+ 
+-				vp = cert_pair_make(talloc_ctx, certs, cert_attr_names[FR_TLS_CDP][lookup], url, T_OP_ADD);
++				vp = cert_pair_make(talloc_ctx, &cursor, cert_attr_names[FR_TLS_CDP][lookup], url, T_OP_ADD);
+ 				rdebug_pair(L_DBG_LVL_2, request, vp, NULL);
+ 			}
+ 			sk_DIST_POINT_pop_free(crl_dp, DIST_POINT_free);
+@@ -3529,14 +3541,14 @@ int cbtls_verify(int ok, X509_STORE_CTX *ctx)
+ 				switch (name->type) {
+ #ifdef GEN_EMAIL
+ 				case GEN_EMAIL:
+-					vp = cert_pair_make(talloc_ctx, certs, cert_attr_names[FR_TLS_SAN_EMAIL][lookup],
++					vp = cert_pair_make(talloc_ctx, &cursor, cert_attr_names[FR_TLS_SAN_EMAIL][lookup],
+ 							    name->d.rfc822Name, T_OP_SET);
+ 					rdebug_pair(L_DBG_LVL_2, request, vp, NULL);
+ 					break;
+ #endif	/* GEN_EMAIL */
+ #ifdef GEN_DNS
+ 				case GEN_DNS:
+-					vp = cert_pair_make(talloc_ctx, certs, cert_attr_names[FR_TLS_SAN_DNS][lookup],
++					vp = cert_pair_make(talloc_ctx, &cursor, cert_attr_names[FR_TLS_SAN_DNS][lookup],
+ 							    name->d.dNSName, T_OP_SET);
+ 					rdebug_pair(L_DBG_LVL_2, request, vp, NULL);
+ 					break;
+@@ -3547,7 +3559,7 @@ int cbtls_verify(int ok, X509_STORE_CTX *ctx)
+ 					if (NID_ms_upn == OBJ_obj2nid(name->d.otherName->type_id)) {
+ 					    /* we've got a UPN - Must be ASN1-encoded UTF8 string */
+ 					    if (name->d.otherName->value->type == V_ASN1_UTF8STRING) {
+-						    vp = cert_pair_make(talloc_ctx, certs, cert_attr_names[FR_TLS_SAN_UPN][lookup],
++						    vp = cert_pair_make(talloc_ctx, &cursor, cert_attr_names[FR_TLS_SAN_UPN][lookup],
+ 									    name->d.otherName->value->value.utf8string, T_OP_SET);
+ 						    rdebug_pair(L_DBG_LVL_2, request, vp, NULL);
+ 						break;
+@@ -3560,7 +3572,7 @@ int cbtls_verify(int ok, X509_STORE_CTX *ctx)
+ #endif	/* GEN_OTHERNAME */
+ #ifdef GEN_URI
+ 				case GEN_URI:
+-					vp = cert_pair_make(talloc_ctx, certs, cert_attr_names[FR_TLS_SAN_URI][lookup],
++					vp = cert_pair_make(talloc_ctx, &cursor, cert_attr_names[FR_TLS_SAN_URI][lookup],
+ 							    name->d.uniformResourceIdentifier, T_OP_SET);
+ 					rdebug_pair(L_DBG_LVL_2, request, vp, NULL);
+ 					break;
+@@ -3670,12 +3682,14 @@ int cbtls_verify(int ok, X509_STORE_CTX *ctx)
+ 				fr_bin2hex(value + 2, srcp, asn1len);
+ 			}
+ 
+-			vp = fr_pair_make(talloc_ctx, certs, attribute, value, T_OP_ADD);
++			vp = fr_pair_make(talloc_ctx, NULL, attribute, value, T_OP_ADD);
+ 			if (!vp) {
+ 				RDEBUG3("Skipping %s += '%s'.  Please check that both the "
+ 					"attribute and value are defined in the dictionaries",
+ 					attribute, value);
+ 			} else {
++				fr_cursor_insert(&cursor, vp);
++
+ 				/*
+ 				 *	rdebug_pair_list indents (so pre REXDENT())
+ 				 */
+@@ -3693,9 +3707,10 @@ int cbtls_verify(int ok, X509_STORE_CTX *ctx)
+ 			for (i = 0; i < sk_ASN1_OBJECT_num(eku); i++) {
+ 				len = OBJ_obj2txt(value, sizeof(value), sk_ASN1_OBJECT_value(eku, i), 1);
+ 				if ((len > 0) && ((unsigned) len < sizeof(value))) {
+-					vp = fr_pair_make(talloc_ctx, certs,
++					vp = fr_pair_make(talloc_ctx, NULL,
+ 							  "TLS-Client-Cert-X509v3-Extended-Key-Usage-OID",
+ 							  value, T_OP_ADD);
++					fr_cursor_insert(&cursor, vp);
+ 					rdebug_pair(L_DBG_LVL_2, request, vp, NULL);
+ 				}
+ 				else {
+-- 
+2.53.0
+

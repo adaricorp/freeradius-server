@@ -104,11 +104,11 @@ jobs:
         with:
           path: image
 
-      # Fixes that upstream has committed and not yet released. Committed on
-      # top of the release and tagged, because upstream's Dockerfile checks a
-      # tag out. A patch that no longer applies stops the build: a new release
-      # most likely has it, so delete it from patches/.
-      - name: Add the upstream fixes that no release has yet
+      # Fixes that no release has yet (the README says where each is from).
+      # Committed on top of the release and tagged, because upstream's
+      # Dockerfile checks a tag out. A patch that no longer applies stops the
+      # build: a new release most likely has it, so delete it from patches/.
+      - name: Add the fixes that no release has yet
         run: |
           set -euo pipefail
           git config user.name image-build
@@ -217,6 +217,13 @@ jobs:
             # with them once a release has them.
             grep -rqF "Certificate has a name with an embedded NUL byte" /usr/lib/freeradius /usr/sbin/freeradius
           '
+
+      # patches/0004 and 0006, tried on the running server: TLS messages past
+      # their limits are refused, and those within them are read.
+      - name: Try the TLS limits on the built image
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ matrix.arch }}-${{ needs.version.outputs.version }}
+        run: python3 image/tests/tls-limits.py "$IMAGE"
 
   #
   # Merge the per-arch images into the multi-arch manifest lists.

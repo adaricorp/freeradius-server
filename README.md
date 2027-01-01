@@ -36,7 +36,7 @@ See FreeRADIUS/freeradius-server#2780 (open since 2019).
 ## How it works
 
 Nothing is forked. The build checks out upstream at the pinned release tag, adds
-the few upstream fixes in `patches/` (see "Patches" below) and builds *their*
+the few fixes in `patches/` (see "Patches" below) and builds *their*
 unmodified `scripts/docker/dists/ubuntu22/Dockerfile`, then puts one small layer
 over it, this repo's `Dockerfile` (see "Test keys" below). The upstream build stays on the runner; only the image with that layer
 is pushed. Upstream's Dockerfile is the same dist their own
@@ -60,7 +60,8 @@ flaky under emulation. This mirrors upstream's own split-per-arch-then-merge job
 |------|---------|
 | `.freeradius-version` | The pinned release. Single source of truth: the workflow derives the upstream git tag, the published image tags, and the post-build version assertion from this one value. |
 | `.github/workflows/build-and-publish.yml` | Per-arch native build of upstream's Dockerfile → smoke test → manifest merge → push to `ghcr.io/adaricorp/freeradius-server`. |
-| `patches/` | Fixes that upstream has committed and no release has yet. |
+| `patches/` | Fixes that no release has yet: upstream's own commits, and three written for this image. |
+| `tests/` | What the build tries on the built image, apart from the smoke test. |
 | `renovate.json` | Bumps `.freeradius-version` when upstream ships a new 3.2.x release. |
 
 ### Published tags
@@ -77,6 +78,8 @@ Every build fails loudly rather than publishing something subtly wrong:
   binaries cannot drift);
 - `freerad` must be **uid/gid 101** and `/etc/raddb` must be a symlink
   (upstream's layout);
+- `tests/tls-limits.py` must pass: radiusd refuses TLS messages that are past the
+  limits of patches `0004` and `0006`, and reads those that are within them;
 - the merged manifest list must advertise **both** `linux/amd64` and
   `linux/arm64`.
 
@@ -103,7 +106,8 @@ itself, use that image and archive this repo.
 ## Licensing & provenance
 
 This repo contains only build glue and the patches in `patches/`, which are
-upstream's own commits — no other FreeRADIUS source and no modified Dockerfile.
+upstream's own commits but for `0004` to `0006` — no other FreeRADIUS source and
+no modified Dockerfile.
 The published image is built from
 [FreeRADIUS](https://github.com/FreeRADIUS/freeradius-server) source at a public
 release tag plus those patches, and FreeRADIUS is licensed
@@ -124,8 +128,8 @@ $ docker inspect ghcr.io/adaricorp/freeradius-server:3.2.10 \
 
 ## Patches
 
-`patches/` holds upstream commits that no 3.2 release has yet, in the order they
-apply. Each names the commit it was taken from. A patch belongs here only if
+`patches/` holds fixes that no 3.2 release has yet, in the order they apply. All
+but `0004` to `0006` are upstream commits, and name the commit. A patch belongs here only if
 the fix can't wait for upstream's next release, and it leaves with the first
 release that has it: `git am` then fails and stops the build, so a pull request
 that raises `.freeradius-version` also deletes the patches that release contains,
@@ -136,6 +140,19 @@ and the line in the smoke test that looks for them.
 | `0001`, part of upstream `dab04c8462fb` | A helper that the next one uses |
 | `0002`, upstream `1e008c5f88c2` | 3.2.11 cuts a name in a client certificate at an embedded NUL, so `admin\0.example.com` reads as `admin`. This refuses such a certificate, and reads names in any encoding |
 | `0003`, upstream `7e098ff80c4f` | 3.2.11 decodes escapes in those names, so `adm\151n` reads as `admin` |
+| `0004`, written for this image | OpenSSL reads a client's certificates before anything checks who signed them, and some take long to read, so anyone could keep the server busy. This refuses, unread, a certificate whose elliptic curve is written out in full, more than ten certificates, and more than 16 KB of them |
+| `0005`, written for this image | A certificate with very many names took much longer than it has to. This puts each name at the end of the server's list without walking the list |
+| `0006`, written for this image | OpenSSL also works through everything that a client offers in its first TLS message. This refuses one that offers more than 500 ciphers, groups or signature algorithms. Fewer than 400 of each exist. It also refuses one that lists more than 1,024 octets of OCSP responders and extensions, or of CA names: OpenSSL keeps those for the whole session, in far more memory than they were sent in, and the server uses none of them |
+
+`0004` and `0006` stay until FreeRADIUS, or the OpenSSL in the image, limits that
+work itself, and `0005` until a release adds the names in the same way. `git am`
+may not notice when one does, so look when a release comes out.
+`tests/tls-limits.py` shows that the refusals work, not whether they are still
+needed.
+
+The refusals don't cap the memory of a session. Within these limits a RADIUS over
+TLS connection can still take about 680 KiB, without any credentials, so
+`max_connections`, and `max_sessions` for EAP, have to fit the server's memory.
 
 ## Test keys
 

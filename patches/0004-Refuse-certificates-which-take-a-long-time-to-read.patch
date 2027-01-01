@@ -1,0 +1,179 @@
+From db47a4c36ff7d1d12018e7663872eba61add49f2 Mon Sep 17 00:00:00 2001
+From: image-build <image-build@localhost>
+Date: Fri, 1 Jan 2027 18:00:00 +0000
+Subject: [PATCH] Refuse certificates which take a long time to read
+
+OpenSSL reads the certificates that the other end of a TLS session sends,
+and their public keys, before anything checks who signed them. A certificate
+can write its elliptic curve out in full instead of naming it, and OpenSSL
+then has to calculate with a curve which the sender chose. That can take
+long. So someone without any credentials can keep the server busy, and
+nobody else is authenticated.
+
+Look at a Certificate message before OpenSSL does, and refuse it if a
+certificate in it has a curve written out in full, which RFC 5480 forbids, or
+if it has more than ten certificates, or more than 16K in all, which is as
+much as EAP allows. The log says which of these it was.
+
+This is in the message callback, as that is the only place which sees the
+whole message, decrypted and put together from its TLS records and EAP
+fragments, before OpenSSL reads the certificates. It covers every user of TLS
+in the server: EAP-TLS, TTLS, PEAP, TEAP, and RADIUS over TLS, as a server
+and as a client, with TLS 1.2 and TLS 1.3.
+
+OpenSSL 3.2 and later also ask for compressed certificates (RFC 8879), which
+the callback would only see compressed. So don't ask for those.
+
+[not an upstream commit: written for this image, for as long as neither
+ OpenSSL nor FreeRADIUS limits this work]
+---
+ src/main/cb.c  | 100 ++++++++++++++++++++++++++++++++++++++++++++++++-
+ src/main/tls.c |   9 +++++
+ 2 files changed, 108 insertions(+), 1 deletion(-)
+
+diff --git a/src/main/cb.c b/src/main/cb.c
+index 686c8a0..79a2a08 100644
+--- a/src/main/cb.c
++++ b/src/main/cb.c
+@@ -129,12 +129,103 @@ void cbtls_info(SSL const *s, int where, int ret)
+ 	}
+ }
+ 
++/*
++ *	The most certificates we let the other end send: its own, eight
++ *	intermediate CAs, and a root.  Most chains have two to four.
++ */
++#define TLS_MAX_PEER_CERTS	(10)
++
++/*
++ *	And the most octets in all.  EAP allows no more, either.
++ */
++#define TLS_MAX_PEER_CERTS_SIZE	(16384)
++
++/** Refuse certificates which OpenSSL could take a long time to read
++ *
++ *  OpenSSL reads all of the certificates in a message, and their public
++ *  keys, before anything checks who signed them.  So anyone who can start
++ *  a TLS session can make us do that work.  We refuse:
++ *
++ *  - a certificate with an elliptic curve which is written out in full,
++ *    instead of being named.  Its author then chooses the curve, and OpenSSL
++ *    has to calculate with it, which can take long.  RFC 5480 Section 2.1.1
++ *    forbids such certificates.  Every such curve begins with an OID below
++ *    1.2.840.10045.1 (id-fieldType), and nothing else uses those.  We don't
++ *    look at the OID's tag and length, as BER allows many lengths.
++ *
++ *  - more than TLS_MAX_PEER_CERTS certificates, or TLS_MAX_PEER_CERTS_SIZE
++ *    octets, as other keys and everything else in them take time, too.
++ *
++ *  This callback can't return an error.  But OpenSSL reads the message from
++ *  this same buffer when we return, and nothing else uses the buffer.  So we
++ *  set the length of the list of certificates to more than a message can
++ *  hold.  OpenSSL checks that before it reads any certificate, and then ends
++ *  the handshake with a decode error.
++ *
++ * @param ssl the session.
++ * @param msg the Certificate message, including the handshake header.
++ * @param len of the message.
++ */
++static void tls_check_peer_certs(SSL *ssl, uint8_t *msg, size_t len)
++{
++	static uint8_t const	field_type[] = { 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x01 };
++	REQUEST			*request = SSL_get_ex_data(ssl, FR_TLS_EX_INDEX_REQUEST);
++	fr_tls_server_conf_t	*conf = SSL_get_ex_data(ssl, FR_TLS_EX_INDEX_CONF);
++	size_t			i;
++	int			num = 0;
++	bool			tls13 = false;
++
++	if (len > TLS_MAX_PEER_CERTS_SIZE) {
++		RERROR("(TLS) %s - Refused the certificates we were sent, without reading them: they have more than "
++		       "%d octets", conf->name, TLS_MAX_PEER_CERTS_SIZE);
++		goto refuse;
++	}
++
++	for (i = SSL3_HM_HEADER_LENGTH; (i + sizeof(field_type)) <= len; i++) {
++		if (memcmp(msg + i, field_type, sizeof(field_type)) != 0) continue;
++
++		RERROR("(TLS) %s - Refused the certificates we were sent, without reading them: one has an elliptic "
++		       "curve which is written out in full instead of named, and that could take very long", conf->name);
++		goto refuse;
++	}
++
++#ifdef TLS1_3_VERSION
++	tls13 = (SSL_version(ssl) == TLS1_3_VERSION);
++#endif
++
++	/*
++	 *	Skip the header, the context (TLS 1.3 only), and the
++	 *	length of the list.  Each certificate has a 3 octet
++	 *	length, and is followed in TLS 1.3 by its extensions,
++	 *	with a 2 octet length.
++	 */
++	i = SSL3_HM_HEADER_LENGTH;
++	if (tls13 && (i < len)) i += 1 + msg[i];
++	i += 3;
++
++	while ((i + 3) <= len) {
++		i += 3 + (((size_t) msg[i] << 16) | (msg[i + 1] << 8) | msg[i + 2]);
++		if (tls13 && ((i + 2) <= len)) i += 2 + ((msg[i] << 8) | msg[i + 1]);
++
++		if (++num <= TLS_MAX_PEER_CERTS) continue;
++
++		RERROR("(TLS) %s - Refused the certificates we were sent, without reading them: there are more than %d",
++		       conf->name, TLS_MAX_PEER_CERTS);
++		goto refuse;
++	}
++
++	return;
++
++refuse:
++	memset(msg + SSL3_HM_HEADER_LENGTH, 0xff, 3);
++}
++
+ /*
+  *	Fill in our 'info' with TLS data.
+  */
+ void cbtls_msg(int write_p, int msg_version, int content_type,
+ 	       void const *inbuf, size_t len,
+-	       SSL *ssl UNUSED, void *arg)
++	       SSL *ssl, void *arg)
+ {
+ 	uint8_t const *buf = inbuf;
+ 	tls_session_t *state = (tls_session_t *)arg;
+@@ -165,6 +256,13 @@ void cbtls_msg(int write_p, int msg_version, int content_type,
+ 		return;
+ 	}
+ 
++	/*
++	 *	OpenSSL reads the certificates as soon as we return.
++	 */
++	if (!write_p && (content_type == SSL3_RT_HANDSHAKE) && (len > 0) && (buf[0] == SSL3_MT_CERTIFICATE)) {
++		tls_check_peer_certs(ssl, (uint8_t *) (uintptr_t) inbuf, len);
++	}
++
+ 	/*
+ 	 *	Work around bug #298, where we may be called with a NULL
+ 	 *	argument.  We should really log a serious error
+diff --git a/src/main/tls.c b/src/main/tls.c
+index 34f4af7..697d458 100644
+--- a/src/main/tls.c
++++ b/src/main/tls.c
+@@ -5003,6 +5003,15 @@ post_ca:
+ 
+ 	SSL_CTX_set_options(ctx, ctx_options);
+ 
++#ifdef SSL_OP_NO_RX_CERTIFICATE_COMPRESSION
++	/*
++	 *	OpenSSL 3.2 and later ask for compressed certificates,
++	 *	which tls_check_peer_certs() can't look into.  This flag
++	 *	doesn't fit into ctx_options, which is an int.
++	 */
++	SSL_CTX_set_options(ctx, SSL_OP_NO_RX_CERTIFICATE_COMPRESSION);
++#endif
++
+ 	/*
+ 	 *	TLS 1.3 introduces the concept of early data (also known as zero
+ 	 *	round trip data or 0-RTT data). Early data allows a client to send
+-- 
+2.53.0
+
