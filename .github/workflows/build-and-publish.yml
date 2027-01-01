@@ -6,8 +6,9 @@ on:
       - main
       - master
     paths:
-      # Rebuild when the pinned release or this workflow changes
+      # Rebuild when the pinned release, a patch or this workflow changes
       - ".freeradius-version"
+      - "patches/**"
       - ".github/workflows/build-and-publish.yml"
   # Weekly rebuild of the SAME version tag, so the ubuntu:22.04 runtime base
   # picks up OS security patches even when FreeRADIUS itself hasn't released.
@@ -19,8 +20,8 @@ on:
 
 env:
   REGISTRY: ghcr.io
-  IMAGE_NAME: adaricorp/freeradius-server
-  # Upstream repo and dist we rebuild, unmodified. `ubuntu22` is upstream's
+  IMAGE_NAME: ${{ github.repository }}
+  # Upstream repo and dist we rebuild, plus what is in patches/. `ubuntu22` is upstream's
   # DOCKER_DEFAULT_UBUNTU, i.e. what `freeradius/freeradius-server:<version>`
   # on Docker Hub is built from.
   UPSTREAM_REPO: FreeRADIUS/freeradius-server
@@ -85,9 +86,9 @@ jobs:
     name: build-${{ matrix.arch }}
 
     steps:
-      # The build context is upstream's tree, unmodified — their Dockerfile
-      # does `COPY . .` and then `git checkout ${release}` inside the builder,
-      # so the checkout must carry full history and tags.
+      # The build context is upstream's tree — their Dockerfile does
+      # `COPY . .` and then `git checkout ${release}` inside the builder, so
+      # the checkout must carry full history and tags.
       - name: Checkout upstream FreeRADIUS at the pinned release
         uses: actions/checkout@v7
         with:
@@ -95,13 +96,29 @@ jobs:
           ref: ${{ needs.version.outputs.upstream_tag }}
           fetch-depth: 0
 
-      # This repo, for Dockerfile.adari (the layer that strips upstream's
-      # generated test keys). Kept in a subdirectory so upstream's tree stays
-      # the unmodified build context.
+      # This repo, for patches/ and its Dockerfile (the layer that strips
+      # upstream's generated test keys). Kept in a subdirectory, apart from
+      # upstream's tree.
       - name: Checkout this repo
         uses: actions/checkout@v7
         with:
-          path: adari
+          path: image
+
+      # Fixes that upstream has committed and not yet released. Committed on
+      # top of the release and tagged, because upstream's Dockerfile checks a
+      # tag out. A patch that no longer applies stops the build: a new release
+      # most likely has it, so delete it from patches/.
+      - name: Add the upstream fixes that no release has yet
+        run: |
+          set -euo pipefail
+          git config user.name image-build
+          git config user.email image-build@localhost
+          shopt -s nullglob
+          for patch in image/patches/*.patch; do
+            git am "$patch" || { echo "::error::$patch does not apply to this release"; exit 1; }
+          done
+          git tag patched-build
+          git log --oneline -5
 
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@v4
@@ -139,7 +156,7 @@ jobs:
           no-cache: true
           platforms: ${{ matrix.platform }}
           build-args: |
-            release=${{ needs.version.outputs.upstream_tag }}
+            release=patched-build
           tags: freeradius-upstream:local
           provenance: false
           sbom: false
@@ -147,13 +164,13 @@ jobs:
       # Upstream's build runs raddb/certs' Makefile, which leaves a test CA
       # with its private key, a signed client certificate and key and PKCS#12
       # bundles in the image: identical in every copy of this public image,
-      # and enough to pass EAP-TLS against the stock eap module (adarigod
-      # issue 3754). Dockerfile.adari removes them over upstream's image.
+      # and enough to pass EAP-TLS against the stock eap module.
+      # This repo's Dockerfile removes them over upstream's image.
       - name: Build and push per-arch image without the test keys
         uses: docker/build-push-action@v7
         with:
-          context: ./adari
-          file: ./adari/Dockerfile.adari
+          context: ./image
+          file: ./image/Dockerfile
           push: true
           platforms: ${{ matrix.platform }}
           build-args: |
@@ -161,22 +178,22 @@ jobs:
           tags: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ matrix.arch }}-${{ needs.version.outputs.version }}
           labels: |
             org.opencontainers.image.title=freeradius-server
-            org.opencontainers.image.description=Multi-arch (amd64+arm64) rebuild of the official FreeRADIUS ubuntu22 image for Adari
+            org.opencontainers.image.description=Multi-arch (amd64+arm64) rebuild of the official FreeRADIUS ubuntu22 image
             org.opencontainers.image.version=${{ needs.version.outputs.version }}
-            org.opencontainers.image.source=https://github.com/adaricorp/freeradius-server
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.licenses=GPL-2.0-or-later
-            org.adari.upstream.repository=https://github.com/${{ env.UPSTREAM_REPO }}
-            org.adari.upstream.ref=${{ needs.version.outputs.upstream_tag }}
-            org.adari.upstream.dist=${{ env.UPSTREAM_DIST }}
+            upstream.repository=https://github.com/${{ env.UPSTREAM_REPO }}
+            upstream.ref=${{ needs.version.outputs.upstream_tag }}
+            upstream.patches=https://github.com/${{ github.repository }}/tree/${{ github.sha }}/patches
+            upstream.dist=${{ env.UPSTREAM_DIST }}
           # Keep each arch a plain manifest (no attestation index) so the
           # manifest-list merge below stays predictable.
           provenance: false
           sbom: false
 
       # Smoke-test what we just built, natively, before it can reach a manifest
-      # list. Asserts the three things adarigod actually depends on: the binary
-      # runs on this arch, it IS the pinned version, and the uid-101 /
-      # /etc/raddb layout that `freeradius.py` hard-codes is intact.
+      # list. Asserts that the binary runs on this arch, that it IS the pinned
+      # version, and that upstream's uid-101 and /etc/raddb layout is intact.
       - name: Smoke-test the built image
         env:
           WANT: ${{ needs.version.outputs.version }}
@@ -196,10 +213,13 @@ jobs:
             test ! -e ca.key
             ! ls client.* user@example.org.* *.p12 >/dev/null 2>&1
             test "$(grep -l "PRIVATE KEY" * 2>/dev/null)" = server.pem
+            # The fixes in patches/ are in the server that was built. Goes
+            # with them once a release has them.
+            grep -rqF "Certificate has a name with an embedded NUL byte" /usr/lib/freeradius /usr/sbin/freeradius
           '
 
   #
-  # Merge the per-arch images into the multi-arch manifest lists adarigod pins.
+  # Merge the per-arch images into the multi-arch manifest lists.
   #
   manifest:
     needs:
