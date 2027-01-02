@@ -1,0 +1,174 @@
+From 30ef691ed7cc6d4e7908d293c4eb08c417b6650e Mon Sep 17 00:00:00 2001
+From: image-build <image-build@localhost>
+Date: Fri, 1 Jan 2027 18:00:00 +0000
+Subject: [PATCH] Refuse a ClientHello which offers far too much
+
+OpenSSL works through everything that a client offers in its ClientHello,
+before anything checks who the client is. So a client which sends very long
+lists can keep the server busy, without any credentials.
+
+It can use up the server's memory, too. OpenSSL makes objects for each OCSP
+responder, OCSP extension and CA name that a client lists, and keeps them as
+long as the session. They take far more memory than the list does.
+
+Refuse a ClientHello which offers more than 500 ciphers, groups, or signature
+algorithms. That is more than there are, so no client needs as many. Refuse
+one with more than 1024 octets of OCSP responders and extensions, or of CA
+names, as well. The server uses none of them. Clients which ask for OCSP name
+no responder, and few clients list their CAs. The log says which of them it
+was.
+
+[not an upstream commit: written for this image, for as long as neither
+ OpenSSL nor FreeRADIUS limits this work]
+---
+ src/include/tls-h |  3 ++
+ src/main/cb.c     | 79 +++++++++++++++++++++++++++++++++++++++++++++++
+ src/main/listen.c |  7 ++++-
+ src/main/tls.c    |  5 +++
+ 4 files changed, 93 insertions(+), 1 deletion(-)
+
+diff --git a/src/include/tls-h b/src/include/tls-h
+index 5963718..f811bb5 100644
+--- a/src/include/tls-h
++++ b/src/include/tls-h
+@@ -306,6 +306,9 @@ void 		cbtls_info(SSL const *s, int where, int ret);
+ void 		cbtls_msg(int write_p, int msg_version, int content_type, void const *buf, size_t len, SSL *ssl,
+ 			  void *arg);
+ int		cbtls_verify(int ok, X509_STORE_CTX *ctx);
++#if OPENSSL_VERSION_NUMBER >= 0x10101000L && !defined(LIBRESSL_VERSION_NUMBER)
++int		cbtls_client_hello(SSL *ssl, int *alert, void *arg);
++#endif
+ #ifdef PSK_MAX_IDENTITY_LEN
+ unsigned int	psk_server_callback(SSL *ssl, const char *identity, unsigned char *psk, unsigned int max_psk_len);
+ #endif
+diff --git a/src/main/cb.c b/src/main/cb.c
+index 79a2a08..4f9be9b 100644
+--- a/src/main/cb.c
++++ b/src/main/cb.c
+@@ -129,6 +129,85 @@ void cbtls_info(SSL const *s, int where, int ret)
+ 	}
+ }
+ 
++#if OPENSSL_VERSION_NUMBER >= 0x10101000L && !defined(LIBRESSL_VERSION_NUMBER)
++/*
++ *	The most ciphers, groups, or signature algorithms we let a client
++ *	offer.  There are fewer than 400 of any of them.
++ */
++#define TLS_MAX_CLIENT_OFFERS	(500)
++
++/*
++ *	The most octets of OCSP responders and extensions, or of CA names, we
++ *	let it list.  A client which asks for OCSP has no need to name a
++ *	responder, and few clients list their CAs.  About ten names fit.
++ */
++#define TLS_MAX_CLIENT_NAMES_SIZE	(1024)
++
++/** Refuse a ClientHello with very long lists
++ *
++ *  OpenSSL works through everything that a client offers.  So anyone who
++ *  can connect to us can make us do a lot of work.
++ *
++ *  It also makes objects for each OCSP responder, OCSP extension and CA name
++ *  that a client lists, and keeps them as long as the session.  They take far
++ *  more memory than the list does, and we don't use any of them.
++ *
++ * @param ssl the session.
++ * @param alert to send if we refuse the ClientHello.
++ * @param arg unused.
++ * @return SSL_CLIENT_HELLO_SUCCESS or SSL_CLIENT_HELLO_ERROR.
++ */
++int cbtls_client_hello(SSL *ssl, int *alert, UNUSED void *arg)
++{
++	static struct {
++		unsigned int	type;
++		size_t		fixed;		//!< octets besides the entries.
++		int		max;
++		size_t		size;		//!< of each, in octets.
++		char const	*name;
++	} const extensions[] = {
++		{ TLSEXT_TYPE_supported_groups, 2, TLS_MAX_CLIENT_OFFERS, 2, "groups" },
++		{ TLSEXT_TYPE_signature_algorithms, 2, TLS_MAX_CLIENT_OFFERS, 2, "signature algorithms" },
++		{ TLSEXT_TYPE_signature_algorithms_cert, 2, TLS_MAX_CLIENT_OFFERS, 2, "signature algorithms for certificates" },
++		{ TLSEXT_TYPE_status_request, 5, TLS_MAX_CLIENT_NAMES_SIZE, 1, "octets of OCSP responders and extensions" },
++		{ TLSEXT_TYPE_certificate_authorities, 2, TLS_MAX_CLIENT_NAMES_SIZE, 1, "octets of CA names" }
++	};
++	REQUEST			*request = SSL_get_ex_data(ssl, FR_TLS_EX_INDEX_REQUEST);
++	fr_tls_server_conf_t	*conf = SSL_get_ex_data(ssl, FR_TLS_EX_INDEX_CONF);
++	char const		*name = "ciphers";
++	int			max = TLS_MAX_CLIENT_OFFERS;
++	unsigned char const	*data;
++	size_t			i, len;
++
++	/*
++	 *	A cipher has 2 octets.  In the format of SSLv2 it has 3, so
++	 *	there we refuse more than 333.
++	 */
++	len = SSL_client_hello_get0_ciphers(ssl, &data);
++	if (len > (TLS_MAX_CLIENT_OFFERS * 2)) goto refuse;
++
++	/*
++	 *	These have a 2 octet length, and then the entries.  The one
++	 *	for OCSP has two such lists, and a type of 1 octet.
++	 */
++	for (i = 0; i < (sizeof(extensions) / sizeof(extensions[0])); i++) {
++		if (!SSL_client_hello_get0_ext(ssl, extensions[i].type, &data, &len)) continue;
++
++		name = extensions[i].name;
++		max = extensions[i].max;
++		if (len > (extensions[i].fixed + (max * extensions[i].size))) goto refuse;
++	}
++
++	return SSL_CLIENT_HELLO_SUCCESS;
++
++refuse:
++	RERROR("(TLS) %s - Refused the ClientHello: it offers more than %d %s", conf->name, max, name);
++	*alert = SSL_AD_ILLEGAL_PARAMETER;
++
++	return SSL_CLIENT_HELLO_ERROR;
++}
++#endif
++
+ /*
+  *	The most certificates we let the other end send: its own, eight
+  *	intermediate CAs, and a root.  Most chains have two to four.
+diff --git a/src/main/listen.c b/src/main/listen.c
+index c5049e0..f7ceaa7 100644
+--- a/src/main/listen.c
++++ b/src/main/listen.c
+@@ -1066,11 +1066,16 @@ static int radiusv11_server_alpn_cb(SSL *ssl,
+ 	return SSL_TLSEXT_ERR_ALERT_FATAL;
+ }
+ 
+-static int radiusv11_client_hello_cb(UNUSED SSL *s, int *alert, void *arg)
++static int radiusv11_client_hello_cb(SSL *s, int *alert, void *arg)
+ {
+ 	rad_listen_t *this = arg;
+ 	listen_socket_t *sock = this->data;
+ 
++	/*
++	 *	There can be only one of these callbacks, and this one replaces the one from tls_init_ctx().
++	 */
++	if (cbtls_client_hello(s, alert, NULL) != SSL_CLIENT_HELLO_SUCCESS) return SSL_CLIENT_HELLO_ERROR;
++
+ 	/*
+ 	 *	The server_alpn_cb ran, and checked that the configured ALPN matches the negotiated one.
+ 	 */
+diff --git a/src/main/tls.c b/src/main/tls.c
+index e44d0d7..7e8fdbe 100644
+--- a/src/main/tls.c
++++ b/src/main/tls.c
+@@ -5078,6 +5078,11 @@ post_ca:
+ 	/* Set Info callback */
+ 	SSL_CTX_set_info_callback(ctx, cbtls_info);
+ 
++#if OPENSSL_VERSION_NUMBER >= 0x10101000L && !defined(LIBRESSL_VERSION_NUMBER)
++	/* Limit what a client can make us do with its first message */
++	SSL_CTX_set_client_hello_cb(ctx, cbtls_client_hello, NULL);
++#endif
++
+ 	/*
+ 	 *	Callbacks, etc. for session resumption.
+ 	 */
+-- 
+2.53.0
+
